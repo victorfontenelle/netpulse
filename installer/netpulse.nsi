@@ -2,7 +2,7 @@
 
 Unicode True
 Name "NetPulse"
-OutFile "../dist/NetPulse-Setup.exe"
+OutFile "..\dist\NetPulse-Setup.exe"
 InstallDir "$LOCALAPPDATA\NetPulse"
 InstallDirRegKey HKCU "Software\NetPulse" "InstallDir"
 RequestExecutionLevel user
@@ -16,8 +16,8 @@ SetCompressor /SOLID lzma
 
 ; Modern UI configuration
 !define MUI_ABORTWARNING
-!define MUI_ICON "../assets/netpulse.ico"
-!define MUI_UNICON "../assets/netpulse.ico"
+!define MUI_ICON "..\assets\netpulse.ico"
+!define MUI_UNICON "..\assets\netpulse.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Abrir o NetPulse agora"
 
@@ -37,6 +37,7 @@ SetCompressor /SOLID lzma
 VIProductVersion "0.2.0.0"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductName" "NetPulse"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "CompanyName" "NetPulse"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "LegalCopyright" "MIT License - NetPulse"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileDescription" "Instalador do NetPulse - Gaming Telemetry & DNS Monitor"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileVersion" "0.2.0.0"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductVersion" "0.2.0"
@@ -45,8 +46,8 @@ Section "NetPulse (obrigatório)" SecMain
     SectionIn RO
     SetOutPath "$INSTDIR"
 
-    File "../dist/NetPulse.exe"
-    File "../assets/netpulse.ico"
+    File "..\dist\NetPulse.exe"
+    File "..\assets\netpulse.ico"
 
     WriteRegStr HKCU "Software\NetPulse" "InstallDir" "$INSTDIR"
 
