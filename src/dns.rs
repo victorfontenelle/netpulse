@@ -272,6 +272,56 @@ pub async fn flush_dns_cache() -> Result<String, String> {
 }
 
 // ============================================================================
+// PowerShell UTF-16LE Base64 encoder (eliminates all quote/encoding bugs)
+// ============================================================================
+
+/// Encodes a PowerShell script as UTF-16LE Base64 for `powershell -EncodedCommand`.
+/// This avoids every Windows nested-quote and OEM codepage (CP850) bug.
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Returns matching IPv6 DNS servers for well-known IPv4 DNS providers
+/// so Brazilian IPv6 ISPs (Vivo, Claro, TIM, Oi) don't bypass the chosen DNS.
+pub fn matching_ipv6_dns(primary_v4: &str) -> Option<(&'static str, &'static str)> {
+    match primary_v4.trim() {
+        "1.1.1.1" => Some(("2606:4700:4700::1111", "2606:4700:4700::1001")),
+        "1.1.1.2" => Some(("2606:4700:4700::1112", "2606:4700:4700::1002")),
+        "8.8.8.8" => Some(("2001:4860:4860::8888", "2001:4860:4860::8844")),
+        "9.9.9.9" => Some(("2620:fe::fe", "2620:fe::9")),
+        "208.67.222.222" => Some(("2620:119:35::35", "2620:119:53::53")),
+        "94.140.14.14" => Some(("2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff")),
+        _ => None,
+    }
+}
+
+// ============================================================================
 // Windows implementation
 // ============================================================================
 
@@ -288,29 +338,71 @@ async fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output
 }
 
 #[cfg(target_os = "windows")]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+async fn is_windows_admin() -> bool {
+    let script = "[bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+    let encoded = encode_powershell_utf16le_base64(script);
+    if let Ok(out) = run_hidden(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded],
+    )
+    .await
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
 async fn list_interfaces_windows() -> Vec<NetworkInterface> {
-    // PowerShell gives locale-independent adapter names and IPv4 DNS servers
+    // Emit UTF-8 and prioritize adapters that have an active default IPv4 route (real internet adapter first)
     let script = r#"
-Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
-    $dns = (Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$defaultIfs = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -ExpandProperty InterfaceIndex -Unique)
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+$ordered = @()
+foreach ($idx in $defaultIfs) {
+    $ordered += $adapters | Where-Object { $_.ifIndex -eq $idx }
+}
+$ordered += $adapters | Where-Object { $defaultIfs -notcontains $_.ifIndex }
+foreach ($a in $ordered) {
+    $dns = (Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
     $dnsStr = if ($dns) { $dns -join ',' } else { '' }
-    Write-Output ($_.Name + '|' + $dnsStr)
+    Write-Output ($a.Name + '|' + $dnsStr)
 }
 "#;
+    let encoded = encode_powershell_utf16le_base64(script);
     let mut interfaces = Vec::new();
-    if let Ok(out) = run_hidden("powershell", &["-NoProfile", "-Command", script]).await {
+    if let Ok(out) = run_hidden(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded],
+    )
+    .await
+    {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                let trimmed = line.trim();
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
                 if let Some((name, dns_csv)) = trimmed.split_once('|') {
+                    let clean_name = name.trim().to_string();
+                    if clean_name.is_empty() || interfaces.iter().any(|i: &NetworkInterface| i.name == clean_name) {
+                        continue;
+                    }
                     let dns_list: Vec<String> = dns_csv
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
                     interfaces.push(NetworkInterface {
-                        name: name.trim().to_string(),
+                        name: clean_name,
                         is_dhcp: dns_list.is_empty(),
                         current_dns: dns_list,
                     });
@@ -320,7 +412,6 @@ Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
     }
 
     if interfaces.is_empty() {
-        // Fallback via netsh
         if let Ok(out) = run_hidden("netsh", &["interface", "ip", "show", "dnsservers"]).await {
             let text = String::from_utf8_lossy(&out.stdout);
             interfaces = parse_windows_netsh_dns(&text);
@@ -338,42 +429,93 @@ Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
     interfaces
 }
 
+/// Runs a PowerShell script directly if already elevated, or via Windows UAC
+/// (`Start-Process -Verb RunAs -PassThru -Wait`) using `-EncodedCommand` (UTF-16LE Base64)
+/// so quotes, spaces, and accented interface names (e.g. "Conexão Local") never break.
 #[cfg(target_os = "windows")]
-fn is_elevation_error(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("eleva")
-        || lower.contains("admin")
-        || lower.contains("acesso")
-        || lower.contains("denied")
-        || lower.contains("privilege")
-        || lower.contains("privil")
-}
+async fn run_admin_powershell_windows(action_script: &str) -> Result<(), String> {
+    let err_path = std::env::temp_dir().join(format!("netpulse_dns_err_{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&err_path);
+    let q_err = ps_single_quote(&err_path.to_string_lossy());
 
-#[cfg(target_os = "windows")]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-#[cfg(target_os = "windows")]
-async fn run_elevated_powershell_script(inner_commands: &str) -> Result<(), String> {
-    // Runs the validated DNS commands with Windows UAC prompt (Start-Process -Verb RunAs -Wait)
-    let encoded_inner = inner_commands.replace('"', "`\"");
-    let wrapper = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"{encoded_inner}\"' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+    let wrapped_inner = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         try {{\n\
+         {action_script}\n\
+         exit 0\n\
+         }} catch {{\n\
+         $_.Exception.Message | Out-File -FilePath {q_err} -Encoding UTF8\n\
+         exit 1\n\
+         }}"
     );
-    let out = run_hidden("powershell", &["-NoProfile", "-Command", &wrapper]).await?;
-    if out.status.success() {
-        Ok(())
+    let inner_b64 = encode_powershell_utf16le_base64(&wrapped_inner);
+
+    let out = if is_windows_admin().await {
+        run_hidden(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &inner_b64,
+            ],
+        )
+        .await?
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.to_lowercase().contains("cancel") || stderr.to_lowercase().contains("cancelada") {
-            Err("Alteração de DNS cancelada na janela de permissão (UAC) do Windows.".to_string())
-        } else {
-            Err(
-                "Não foi possível elevar permissão automaticamente. Execute o NetPulse como Administrador."
-                    .to_string(),
-            )
-        }
+        // Launch elevated PowerShell via UAC using pure-ASCII Base64 -EncodedCommand (zero nested quote bugs!)
+        let launcher = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             try {{\n\
+                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','{inner_b64}') -Verb RunAs -PassThru -Wait\n\
+                 exit $p.ExitCode\n\
+             }} catch {{\n\
+                 Write-Error $_.Exception.Message\n\
+                 exit 1223\n\
+             }}"
+        );
+        let launcher_b64 = encode_powershell_utf16le_base64(&launcher);
+        run_hidden(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &launcher_b64,
+            ],
+        )
+        .await?
+    };
+
+    let captured_err = std::fs::read_to_string(&err_path)
+        .ok()
+        .map(|s| s.trim().trim_start_matches('\u{feff}').to_string())
+        .filter(|s| !s.is_empty());
+    let _ = std::fs::remove_file(&err_path);
+
+    if out.status.success() {
+        return Ok(());
+    }
+
+    if let Some(detail) = captured_err {
+        return Err(format!("Falha ao aplicar DNS no Windows: {detail}"));
+    }
+
+    let code = out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let lower = stderr.to_lowercase();
+    if code == 1223 || lower.contains("cancel") || lower.contains("cancelada") {
+        Err("Alteração de DNS cancelada na janela de permissão (UAC) do Windows.".to_string())
+    } else if !stderr.is_empty() {
+        Err(format!("Erro ao elevar permissão: {stderr}"))
+    } else {
+        Err(format!(
+            "Não foi possível aplicar o DNS (código {code}). Tente executar o NetPulse como Administrador."
+        ))
     }
 }
 
@@ -383,112 +525,67 @@ async fn apply_dns_windows(
     primary: &str,
     secondary: Option<&str>,
 ) -> Result<String, String> {
-    let iface_arg = format!("name={interface_name}");
-    let out = run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ip",
-            "set",
-            "dns",
-            &iface_arg,
-            "static",
-            primary,
-            "validate=no",
-        ],
-    )
-    .await?;
+    let q_iface = ps_single_quote(interface_name);
+    let dns_v4_array = match secondary {
+        Some(sec) => format!("@('{primary}','{sec}')"),
+        None => format!("@('{primary}')"),
+    };
+    let netsh_v4_sec = match secondary {
+        Some(sec) => format!(
+            "netsh interface ipv4 add dnsservers name=$idx address={sec} index=2 validate=no | Out-Null"
+        ),
+        None => String::new(),
+    };
+    let ipv6_block = match matching_ipv6_dns(primary) {
+        Some((v6_1, v6_2)) => format!(
+            "try {{\n\
+             netsh interface ipv6 set dnsservers name=$idx source=static address={v6_1} validate=no | Out-Null\n\
+             netsh interface ipv6 add dnsservers name=$idx address={v6_2} index=2 validate=no | Out-Null\n\
+             }} catch {{}}"
+        ),
+        None => String::new(),
+    };
 
-    if !out.status.success() {
-        let combined = format!(
-            "{} {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if is_elevation_error(&combined) {
-            // Try automatic UAC elevation using validated IPv4 addresses and escaped interface name
-            let q_iface = ps_single_quote(interface_name);
-            let dns_array = match secondary {
-                Some(sec) => format!("@('{}','{}')", primary, sec),
-                None => format!("@('{}')", primary),
-            };
-            let inner = format!(
-                "Set-DnsClientServerAddress -InterfaceAlias {q_iface} -ServerAddresses {dns_array}; Clear-DnsClientCache"
-            );
-            run_elevated_powershell_script(&inner).await?;
-            let sec_label = secondary.map(|s| format!(" / {s}")).unwrap_or_default();
-            return Ok(format!(
-                "DNS da interface '{interface_name}' alterado para {primary}{sec_label} (via UAC) e cache limpo!"
-            ));
-        }
-        return Err(format!(
-            "Falha no netsh ao definir DNS primário: {}",
-            combined.trim()
-        ));
-    }
+    let action = format!(
+        "$alias = {q_iface}\n\
+         $adapter = Get-NetAdapter -Name $alias -ErrorAction Stop\n\
+         $idx = $adapter.ifIndex\n\
+         Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses {dns_v4_array}\n\
+         $check = (Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses\n\
+         if (-not ($check -contains '{primary}')) {{\n\
+             netsh interface ipv4 set dnsservers name=$idx source=static address={primary} validate=no | Out-Null\n\
+             {netsh_v4_sec}\n\
+         }}\n\
+         {ipv6_block}\n\
+         Clear-DnsClientCache -ErrorAction SilentlyContinue\n\
+         ipconfig /flushdns | Out-Null"
+    );
 
-    if let Some(sec) = secondary {
-        let out2 = run_hidden(
-            "netsh",
-            &[
-                "interface",
-                "ip",
-                "add",
-                "dns",
-                &iface_arg,
-                sec,
-                "index=2",
-                "validate=no",
-            ],
-        )
-        .await?;
-        if !out2.status.success() {
-            let err = String::from_utf8_lossy(&out2.stdout);
-            return Err(format!(
-                "DNS primário aplicado, mas erro no secundário: {}",
-                err.trim()
-            ));
-        }
-    }
+    run_admin_powershell_windows(&action).await?;
 
-    let _ = flush_dns_cache().await;
     let sec_label = secondary.map(|s| format!(" / {s}")).unwrap_or_default();
     Ok(format!(
-        "DNS da interface '{interface_name}' alterado para {primary}{sec_label} e cache limpo!"
+        "DNS da placa '{interface_name}' alterado para {primary}{sec_label} e cache limpo!"
     ))
 }
 
 #[cfg(target_os = "windows")]
 async fn reset_dns_windows(interface_name: &str) -> Result<String, String> {
-    let iface_arg = format!("name={interface_name}");
-    let out = run_hidden(
-        "netsh",
-        &["interface", "ip", "set", "dns", &iface_arg, "source=dhcp"],
-    )
-    .await?;
+    let q_iface = ps_single_quote(interface_name);
+    let action = format!(
+        "$alias = {q_iface}\n\
+         $adapter = Get-NetAdapter -Name $alias -ErrorAction Stop\n\
+         $idx = $adapter.ifIndex\n\
+         Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses\n\
+         try {{ netsh interface ipv6 set dnsservers name=$idx source=dhcp | Out-Null }} catch {{}}\n\
+         Clear-DnsClientCache -ErrorAction SilentlyContinue\n\
+         ipconfig /flushdns | Out-Null"
+    );
 
-    if !out.status.success() {
-        let combined = format!(
-            "{} {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if is_elevation_error(&combined) {
-            let q_iface = ps_single_quote(interface_name);
-            let inner = format!(
-                "Set-DnsClientServerAddress -InterfaceAlias {q_iface} -ResetServerAddresses; Clear-DnsClientCache"
-            );
-            run_elevated_powershell_script(&inner).await?;
-            return Ok(format!(
-                "DNS da interface '{interface_name}' restaurado para Automático (DHCP) via UAC!"
-            ));
-        }
-        return Err(format!("Falha ao restaurar DHCP: {}", combined.trim()));
-    }
+    run_admin_powershell_windows(&action).await?;
 
-    let _ = flush_dns_cache().await;
     Ok(format!(
-        "DNS da interface '{interface_name}' restaurado para Automático (DHCP)!"
+        "DNS da placa '{interface_name}' restaurado para Automático (DHCP)!"
     ))
 }
 
@@ -798,7 +895,34 @@ async fn reset_dns_macos(interface_name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_dns_query, parse_windows_netsh_dns, validate_ipv4};
+    use super::{
+        build_dns_query, encode_powershell_utf16le_base64, matching_ipv6_dns,
+        parse_windows_netsh_dns, validate_ipv4,
+    };
+
+    #[test]
+    fn encodes_powershell_utf16le_base64_correctly() {
+        // Known reference: "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+        // Accented Brazilian Portuguese interface name encodes without error to pure ASCII Base64
+        let b64 = encode_powershell_utf16le_base64("Conexão Local");
+        assert!(b64
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
+    }
+
+    #[test]
+    fn maps_known_ipv6_dns_servers() {
+        assert_eq!(
+            matching_ipv6_dns("8.8.8.8"),
+            Some(("2001:4860:4860::8888", "2001:4860:4860::8844"))
+        );
+        assert_eq!(
+            matching_ipv6_dns("1.1.1.1"),
+            Some(("2606:4700:4700::1111", "2606:4700:4700::1001"))
+        );
+        assert_eq!(matching_ipv6_dns("192.168.1.1"), None);
+    }
 
     #[test]
     fn validates_ipv4_addresses() {
