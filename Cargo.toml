@@ -1,6 +1,6 @@
 [package]
 name = "netpulse"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Monitor de internet, perda de pacotes, ping para Gamers Club, CS2 e Valorant, com benchmark e troca de DNS"
 

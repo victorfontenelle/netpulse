@@ -501,6 +501,10 @@ impl NetPulseGui {
     }
 
     fn flush_dns(&mut self) {
+        if self.dns_applying {
+            return;
+        }
+        self.dns_applying = true;
         let tx = self.tx.clone();
         self.notify(ToastKind::Info, "Limpando cache DNS do sistema...");
         self.rt.spawn(async move {
@@ -2079,13 +2083,15 @@ impl NetPulseGui {
                 badge(ui, &self.current_dns_summary(), EMERALD, EMERALD_BG);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if subtle_button(ui, "DHCP Automático").clicked() {
-                        self.reset_dhcp();
-                    }
-                    ui.add_space(6.0);
-                    if subtle_button(ui, "Limpar Cache").clicked() {
-                        self.flush_dns();
-                    }
+                    ui.add_enabled_ui(!self.dns_applying, |ui| {
+                        if subtle_button(ui, "DHCP Automático").clicked() {
+                            self.reset_dhcp();
+                        }
+                        ui.add_space(6.0);
+                        if subtle_button(ui, "Limpar Cache").clicked() {
+                            self.flush_dns();
+                        }
+                    });
                 });
             });
         });

@@ -393,6 +393,10 @@ impl App {
     }
 
     pub fn flush_dns_shortcut(&mut self) {
+        if self.dns_applying {
+            return;
+        }
+        self.dns_applying = true;
         let tx = self.tx.clone();
         self.set_notice(NoticeLevel::Info, "Limpando cache DNS do sistema...");
         tokio::spawn(async move {

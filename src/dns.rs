@@ -241,15 +241,7 @@ pub async fn reset_dns_dhcp(interface_name: &str) -> Result<String, String> {
 pub async fn flush_dns_cache() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let out = run_hidden("ipconfig", &["/flushdns"]).await?;
-        if out.status.success() {
-            Ok("Cache DNS do Windows limpo com sucesso (ipconfig /flushdns).".to_string())
-        } else {
-            Err(format!(
-                "Falha ao limpar cache DNS: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        flush_dns_windows().await
     }
     #[cfg(target_os = "linux")]
     {
@@ -269,6 +261,43 @@ pub async fn flush_dns_cache() -> Result<String, String> {
     {
         Ok("Limpeza de cache DNS não necessária nesta plataforma.".to_string())
     }
+}
+
+/// Combines trimmed `stderr` and `stdout` bytes into a single readable diagnostic message.
+/// Useful on Windows where tools like `ipconfig` write error details to `stdout`.
+pub fn combine_process_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let err_txt = String::from_utf8_lossy(stderr).trim().to_string();
+    let out_txt = String::from_utf8_lossy(stdout).trim().to_string();
+    match (err_txt.is_empty(), out_txt.is_empty()) {
+        (false, false) => format!("{err_txt} | {out_txt}"),
+        (false, true) => err_txt,
+        (true, false) => out_txt,
+        (true, true) => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsFlushProbe {
+    Ok,
+    ServiceStopped(String),
+    NeedsAdmin(String),
+}
+
+/// Parses the stdout emitted by the non-elevated Windows DNS cache flush probe script.
+pub fn parse_windows_flush_probe(stdout: &str) -> WindowsFlushProbe {
+    for line in stdout.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed == "OK" {
+            return WindowsFlushProbe::Ok;
+        }
+        if let Some(status) = trimmed.strip_prefix("STOPPED|") {
+            return WindowsFlushProbe::ServiceStopped(status.trim().to_string());
+        }
+        if let Some(err) = trimmed.strip_prefix("NEED_ADMIN|") {
+            return WindowsFlushProbe::NeedsAdmin(err.trim().to_string());
+        }
+    }
+    WindowsFlushProbe::NeedsAdmin(stdout.trim().trim_start_matches('\u{feff}').to_string())
 }
 
 // ============================================================================
@@ -433,7 +462,7 @@ foreach ($a in $ordered) {
 /// (`Start-Process -Verb RunAs -PassThru -Wait`) using `-EncodedCommand` (UTF-16LE Base64)
 /// so quotes, spaces, and accented interface names (e.g. "Conexão Local") never break.
 #[cfg(target_os = "windows")]
-async fn run_admin_powershell_windows(action_script: &str) -> Result<(), String> {
+async fn run_admin_powershell_windows(action_script: &str, action_label: &str) -> Result<(), String> {
     let err_path = std::env::temp_dir().join(format!("netpulse_dns_err_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&err_path);
     let q_err = ps_single_quote(&err_path.to_string_lossy());
@@ -502,20 +531,118 @@ async fn run_admin_powershell_windows(action_script: &str) -> Result<(), String>
     }
 
     if let Some(detail) = captured_err {
-        return Err(format!("Falha ao aplicar DNS no Windows: {detail}"));
+        return Err(format!("Falha ao {action_label} no Windows: {detail}"));
     }
 
     let code = out.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let lower = stderr.to_lowercase();
     if code == 1223 || lower.contains("cancel") || lower.contains("cancelada") {
-        Err("Alteração de DNS cancelada na janela de permissão (UAC) do Windows.".to_string())
+        Err(format!(
+            "Operação para {action_label} cancelada na janela de permissão (UAC) do Windows."
+        ))
     } else if !stderr.is_empty() {
-        Err(format!("Erro ao elevar permissão: {stderr}"))
+        Err(format!(
+            "Erro ao elevar permissão para {action_label}: {stderr}"
+        ))
     } else {
         Err(format!(
-            "Não foi possível aplicar o DNS (código {code}). Tente executar o NetPulse como Administrador."
+            "Não foi possível {action_label} (código {code}). Execute o NetPulse como Administrador."
         ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn flush_dns_windows() -> Result<String, String> {
+    let ipconfig_detail = match run_hidden("ipconfig", &["/flushdns"]).await {
+        Ok(out) if out.status.success() => {
+            return Ok("Cache DNS do Windows limpo com sucesso!".to_string());
+        }
+        Ok(out) => combine_process_output(&out.stdout, &out.stderr),
+        Err(err) => err,
+    };
+
+    let probe_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$errMsg = ''
+try {
+    Clear-DnsClientCache -ErrorAction Stop
+    Write-Output 'OK'
+    exit 0
+} catch {
+    $errMsg = $_.Exception.Message
+}
+$svc = Get-Service -Name Dnscache -ErrorAction SilentlyContinue
+if ($null -ne $svc -and $svc.Status -ne 'Running') {
+    Write-Output ('STOPPED|' + $svc.Status)
+    exit 0
+}
+Write-Output ('NEED_ADMIN|' + $errMsg)
+exit 1
+"#;
+    let probe_b64 = encode_powershell_utf16le_base64(probe_script);
+    let probe_out = match run_hidden(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &probe_b64,
+        ],
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(ps_err) => {
+            let detail = if !ipconfig_detail.is_empty() {
+                ipconfig_detail
+            } else {
+                ps_err
+            };
+            return Err(format!("Falha ao limpar cache DNS: {detail}"));
+        }
+    };
+
+    match parse_windows_flush_probe(&String::from_utf8_lossy(&probe_out.stdout)) {
+        WindowsFlushProbe::Ok => Ok("Cache DNS do Windows limpo com sucesso!".to_string()),
+        WindowsFlushProbe::ServiceStopped(_) => Ok(
+            "O serviço 'Cliente DNS' (Dnscache) está desativado no Windows — já não há cache DNS local ativo."
+                .to_string(),
+        ),
+        WindowsFlushProbe::NeedsAdmin(non_admin_err) => {
+            if is_windows_admin().await {
+                let detail = if !non_admin_err.is_empty() {
+                    non_admin_err
+                } else if !ipconfig_detail.is_empty() {
+                    ipconfig_detail
+                } else {
+                    "Verifique se o serviço 'Cliente DNS' (Dnscache) está em execução.".to_string()
+                };
+                return Err(format!("Falha ao limpar cache DNS: {detail}"));
+            }
+
+            let elevated_script = r#"
+$svc = Get-Service -Name Dnscache -ErrorAction SilentlyContinue
+if ($null -ne $svc -and $svc.Status -ne 'Running') {
+    exit 0
+}
+$flushed = $false
+try {
+    Clear-DnsClientCache -ErrorAction Stop
+    $flushed = $true
+} catch {}
+$out = (& ipconfig /flushdns 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -eq 0) {
+    $flushed = $true
+}
+if (-not $flushed) {
+    if ($out) { throw $out } else { throw 'Clear-DnsClientCache e ipconfig /flushdns falharam.' }
+}
+"#;
+            run_admin_powershell_windows(elevated_script, "limpar o cache DNS").await?;
+            Ok("Cache DNS do Windows limpo com sucesso (via Administrador)!".to_string())
+        }
     }
 }
 
@@ -561,7 +688,7 @@ async fn apply_dns_windows(
          ipconfig /flushdns | Out-Null"
     );
 
-    run_admin_powershell_windows(&action).await?;
+    run_admin_powershell_windows(&action, "alterar o DNS").await?;
 
     let sec_label = secondary.map(|s| format!(" / {s}")).unwrap_or_default();
     Ok(format!(
@@ -582,7 +709,7 @@ async fn reset_dns_windows(interface_name: &str) -> Result<String, String> {
          ipconfig /flushdns | Out-Null"
     );
 
-    run_admin_powershell_windows(&action).await?;
+    run_admin_powershell_windows(&action, "restaurar o DNS").await?;
 
     Ok(format!(
         "DNS da placa '{interface_name}' restaurado para Automático (DHCP)!"
@@ -896,9 +1023,38 @@ async fn reset_dns_macos(interface_name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_dns_query, encode_powershell_utf16le_base64, matching_ipv6_dns,
-        parse_windows_netsh_dns, validate_ipv4,
+        build_dns_query, combine_process_output, encode_powershell_utf16le_base64,
+        matching_ipv6_dns, parse_windows_flush_probe, parse_windows_netsh_dns, validate_ipv4,
+        WindowsFlushProbe,
     };
+
+    #[test]
+    fn combines_process_output_streams() {
+        assert_eq!(combine_process_output(b"  erro stdout\r\n", b""), "erro stdout");
+        assert_eq!(combine_process_output(b"", b"  erro stderr\n"), "erro stderr");
+        assert_eq!(
+            combine_process_output(b"detalhe stdout", b"detalhe stderr"),
+            "detalhe stderr | detalhe stdout"
+        );
+        assert_eq!(combine_process_output(b"   ", b"\n"), "");
+    }
+
+    #[test]
+    fn parses_windows_flush_probe_variants() {
+        assert_eq!(parse_windows_flush_probe("\u{feff}OK\r\n"), WindowsFlushProbe::Ok);
+        assert_eq!(
+            parse_windows_flush_probe("STOPPED|Stopped\n"),
+            WindowsFlushProbe::ServiceStopped("Stopped".to_string())
+        );
+        assert_eq!(
+            parse_windows_flush_probe("NEED_ADMIN|Acesso negado\r\n"),
+            WindowsFlushProbe::NeedsAdmin("Acesso negado".to_string())
+        );
+        assert_eq!(
+            parse_windows_flush_probe("saída inesperada\n"),
+            WindowsFlushProbe::NeedsAdmin("saída inesperada".to_string())
+        );
+    }
 
     #[test]
     fn encodes_powershell_utf16le_base64_correctly() {
