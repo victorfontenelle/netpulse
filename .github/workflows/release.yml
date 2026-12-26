@@ -19,6 +19,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup MSVC developer tools (rc.exe for .exe icon)
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build NetPulse GUI & TUI
         run: cargo build --release --bin netpulse-gui --bin netpulse
 
@@ -79,5 +82,15 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: "NetPulse ${{ github.ref_name }}"
+          body: |
+            ## NetPulse ${{ github.ref_name }}
+
+            Monitor de internet, perda de pacotes (burst), ping em tempo real para **Gamers Club**, **Counter-Strike 2 (Valve SDR SP)**, **Valorant BR**, **Google DNS (`8.8.8.8`)**, **Cloudflare (`1.1.1.1`)** e **Roteador Local**, com benchmark real de DNS (UDP:53) e troca de DNS em 1 clique.
+
+            ### Como baixar (Windows)
+            - **`NetPulse-Setup.exe` (Recomendado):** instalador rápido em português com atalhos na Área de Trabalho e Menu Iniciar + desinstalador limpo.
+            - **`NetPulse.exe` (Portátil):** executável único sem instalação nem DLLs extras.
+
+            > **Nota sobre o Windows SmartScreen:** por ser um executável open-source sem certificado pago de assinatura digital, o Windows pode exibir *"O Windows protegeu o computador"* na primeira vez. Clique em **Mais informações → Executar assim mesmo**.
           files: release-assets/*
