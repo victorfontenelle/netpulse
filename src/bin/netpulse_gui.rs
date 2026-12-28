@@ -719,6 +719,10 @@ impl NetPulseGui {
                     self.route_running = false;
                     match err {
                         Some(e) => self.notify(ToastKind::Error, e),
+                        None if self.route_hops.is_empty() => self.notify(
+                            ToastKind::Error,
+                            "O rastreio não retornou saltos. Verifique sua conexão ou tente outro destino.",
+                        ),
                         None => self.notify(ToastKind::Success, "Diagnóstico de rota concluído."),
                     }
                 }

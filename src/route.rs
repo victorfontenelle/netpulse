@@ -65,10 +65,19 @@ pub async fn trace<F: FnMut(Hop)>(host: &str, mut on_hop: F) -> Result<(), Strin
         .spawn()
         .map_err(|e| format!("Não foi possível executar o traceroute: {e}"))?;
     let stdout = child.stdout.take().ok_or("Sem saída do traceroute")?;
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(hop) = parse_hop_line(&line) {
-            on_hop(hop);
+    // O tracert do Windows usa codepage OEM (não-UTF8): ler bytes e converter com perda.
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                if let Some(hop) = parse_hop_line(&line) {
+                    on_hop(hop);
+                }
+            }
         }
     }
     let _ = child.wait().await;
@@ -280,6 +289,13 @@ mod tests {
         let h = parse_hop_line(" 1  192.168.0.1  1.2 ms  1.0 ms").unwrap();
         assert_eq!(h.ip.as_deref(), Some("192.168.0.1"));
         assert!((h.rtt_ms.unwrap() - 1.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_lossy_oem_line() {
+        let raw = b"  4    12 ms    11 ms    12 ms  200.1.2.3\r\n";
+        let h = parse_hop_line(&String::from_utf8_lossy(raw)).unwrap();
+        assert_eq!(h.ip.as_deref(), Some("200.1.2.3"));
     }
 
     #[test]
