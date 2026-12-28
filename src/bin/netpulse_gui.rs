@@ -11,6 +11,7 @@ use netpulse::models::{
     PingQuality, ProbeMode, TargetCategory, TargetConfig, TargetStats,
 };
 use netpulse::ping;
+use netpulse::route;
 use netpulse::servers;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -153,6 +154,7 @@ impl IconBank {
 enum Page {
     Overview,
     Burst,
+    Route,
     Dns,
 }
 
@@ -190,6 +192,9 @@ enum GuiEvent {
         protocol: String,
     },
     BurstFinished,
+    RouteHop(route::Hop),
+    RouteFinished(Option<String>),
+    WarpResult(Result<route::WarpComparison, String>),
 }
 
 struct NetPulseGui {
@@ -216,6 +221,13 @@ struct NetPulseGui {
     burst_packet_count: usize,
     burst_running: bool,
     burst_result: Option<BurstResult>,
+    // Route diagnostic + WARP comparison state
+    route_target_idx: usize,
+    route_hops: Vec<route::Hop>,
+    route_running: bool,
+    warp_running: bool,
+    warp_result: Option<route::WarpComparison>,
+    warp_installed: bool,
 
     // DNS manager state
     interfaces: Vec<NetworkInterface>,
@@ -264,6 +276,12 @@ impl NetPulseGui {
             burst_packet_count: 25,
             burst_running: false,
             burst_result: None,
+            route_target_idx: 0,
+            route_hops: Vec::new(),
+            route_running: false,
+            warp_running: false,
+            warp_result: None,
+            warp_installed: route::warp_installed(),
             interfaces: vec![NetworkInterface {
                 name: "Detectando...".to_string(),
                 current_dns: vec![],
@@ -336,6 +354,46 @@ impl NetPulseGui {
                 });
             });
         }
+    }
+
+    fn start_route_trace(&mut self) {
+        if self.route_running {
+            return;
+        }
+        let Some(target) = self.targets.get(self.route_target_idx) else {
+            return;
+        };
+        let host = target.config.host.clone();
+        self.route_hops.clear();
+        self.route_running = true;
+        self.notify(ToastKind::Info, format!("Rastreando rota até {host}..."));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let txh = tx.clone();
+            let res = route::trace(&host, move |h| {
+                let _ = txh.send(GuiEvent::RouteHop(h));
+            })
+            .await;
+            let _ = tx.send(GuiEvent::RouteFinished(res.err()));
+        });
+    }
+
+    fn start_warp_compare(&mut self) {
+        if self.warp_running {
+            return;
+        }
+        let Some(target) = self.targets.get(self.route_target_idx) else {
+            return;
+        };
+        let cfg = target.config.clone();
+        self.warp_running = true;
+        self.warp_result = None;
+        self.notify(ToastKind::Info, "Comparando ping com e sem WARP (cerca de 30 s)...");
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = route::compare_warp(&cfg, 15).await;
+            let _ = tx.send(GuiEvent::WarpResult(res));
+        });
     }
 
     fn start_burst_test(&mut self) {
@@ -656,6 +714,24 @@ impl NetPulseGui {
                         b.protocol_used = protocol;
                     }
                 }
+                GuiEvent::RouteHop(h) => self.route_hops.push(h),
+                GuiEvent::RouteFinished(err) => {
+                    self.route_running = false;
+                    match err {
+                        Some(e) => self.notify(ToastKind::Error, e),
+                        None => self.notify(ToastKind::Success, "Diagnóstico de rota concluído."),
+                    }
+                }
+                GuiEvent::WarpResult(res) => {
+                    self.warp_running = false;
+                    match res {
+                        Ok(c) => {
+                            self.warp_result = Some(c);
+                            self.notify(ToastKind::Success, "Comparação com WARP concluída.");
+                        }
+                        Err(e) => self.notify(ToastKind::Error, e),
+                    }
+                }
                 GuiEvent::BurstFinished => {
                     self.burst_running = false;
                     let summary = if let Some(ref mut b) = self.burst_result {
@@ -807,6 +883,7 @@ impl eframe::App for NetPulseGui {
                         match self.page {
                             Page::Overview => self.render_overview(ui, &diag),
                             Page::Burst => self.render_burst_page(ui),
+                            Page::Route => self.render_route_page(ui),
                             Page::Dns => self.render_dns_page(ui),
                         }
                     });
@@ -917,6 +994,8 @@ impl NetPulseGui {
         self.nav_button(ui, Page::Overview, "Visão Geral", "Ping ao vivo & jogos");
         ui.add_space(6.0);
         self.nav_button(ui, Page::Burst, "Teste de Perda", "Rajada de pacotes");
+        ui.add_space(6.0);
+        self.nav_button(ui, Page::Route, "Diagnóstico de Rota", "Traceroute & WARP");
         ui.add_space(6.0);
         self.nav_button(ui, Page::Dns, "DNS & Benchmark", "Trocar & otimizar DNS");
 
@@ -2011,6 +2090,128 @@ impl NetPulseGui {
     // ========================================================================
     // PAGE 3: DNS MANAGER & BENCHMARK (WITH REAL PLATFORM LOGOS + INDIVIDUAL TEST)
     // ========================================================================
+    fn render_route_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Diagnóstico de Rota")
+                .font(font_semi(23.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Veja por quais saltos seu pacote passa até o servidor e descubra se o ping alto vem do Wi-Fi, da operadora ou da distância.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Destino:").size(13.0).color(TEXT_SECONDARY));
+                let current = self
+                    .targets
+                    .get(self.route_target_idx)
+                    .map(|t| format!("{} ({})", t.config.name, t.config.host))
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt("route_target_combo")
+                    .width(300.0)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (i, t) in self.targets.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.route_target_idx,
+                                i,
+                                format!("{} — {}", t.config.name, t.config.host),
+                            );
+                        }
+                    });
+                ui.add_space(8.0);
+                let label = if self.route_running { "Rastreando..." } else { "Rastrear rota" };
+                if primary_button(ui, label).clicked() {
+                    self.start_route_trace();
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                fixed_mono_cell(ui, 40.0, "#", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 170.0, "IP", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 90.0, "Latência", TEXT_MUTED, true);
+            });
+            ui.add_space(4.0);
+            if self.route_hops.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum rastreio ainda. Clique em \"Rastrear rota\".")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+            for h in &self.route_hops {
+                ui.horizontal(|ui| {
+                    fixed_mono_cell(ui, 40.0, &h.n.to_string(), TEXT_SECONDARY, false);
+                    fixed_mono_cell(ui, 170.0, h.ip.as_deref().unwrap_or("*"), TEXT_PRIMARY, false);
+                    match h.rtt_ms {
+                        Some(ms) => fixed_mono_cell(ui, 90.0, &format!("{ms:.0} ms"), ping_color(ms), true),
+                        None => fixed_mono_cell(ui, 90.0, "sem resposta", TEXT_MUTED, false),
+                    }
+                });
+            }
+            if !self.route_running && !self.route_hops.is_empty() {
+                ui.add_space(10.0);
+                for line in route::analyze(&self.route_hops) {
+                    ui.label(RichText::new(format!("• {line}")).size(12.5).color(TEXT_SECONDARY));
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Comparar com Cloudflare WARP")
+                    .font(font_semi(16.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Mede o ping do destino selecionado sem e com WARP e mostra se a rota da Cloudflare é melhor que a da sua operadora. O estado original do WARP é restaurado ao final.",
+                )
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+            );
+            ui.add_space(10.0);
+            if self.warp_installed {
+                let label = if self.warp_running { "Comparando..." } else { "Comparar ping com/sem WARP" };
+                if primary_button(ui, label).clicked() {
+                    self.start_warp_compare();
+                }
+            } else {
+                ui.label(
+                    RichText::new("WARP não encontrado. Instale grátis em one.one.one.one e reabra o NetPulse.")
+                        .size(12.5)
+                        .color(AMBER),
+                );
+            }
+            if let Some(c) = &self.warp_result {
+                ui.add_space(10.0);
+                let fmt = |v: Option<f64>, loss: f64| match v {
+                    Some(ms) => format!("{ms:.0} ms (perda {loss:.0}%)"),
+                    None => "sem resposta".to_string(),
+                };
+                ui.label(RichText::new(format!("Sem WARP: {}", fmt(c.without_ms, c.without_loss))).size(13.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new(format!("Com WARP: {}", fmt(c.with_ms, c.with_loss))).size(13.0).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                ui.label(RichText::new(c.verdict()).size(13.0).color(ACCENT_CYAN));
+            }
+        });
+    }
+
     fn render_dns_page(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2757,6 +2958,18 @@ fn paint_nav_icon(painter: &egui::Painter, rect: Rect, page: Page, color: Color3
                     Pos2::new(x + bar_w * 0.5, bottom),
                 );
                 painter.rect_filled(bar, CornerRadius::same(1), color);
+            }
+        }
+        Page::Route => {
+            let pts = [
+                Pos2::new(c.x - r, c.y + r * 0.6),
+                Pos2::new(c.x - r * 0.3, c.y - r * 0.1),
+                Pos2::new(c.x + r * 0.2, c.y + r * 0.35),
+                Pos2::new(c.x + r, c.y - r * 0.7),
+            ];
+            painter.add(Shape::line(pts.to_vec(), Stroke::new(1.6_f32, color)));
+            for q in pts {
+                painter.circle_filled(q, 2.2, color);
             }
         }
         Page::Dns => {
