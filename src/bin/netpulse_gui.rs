@@ -39,6 +39,9 @@ const FONT_JB_MONO_BOLD: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMon
 const ICON_GAMERSCLUB: &[u8] = include_bytes!("../../assets/icons/gamersclub.png");
 const ICON_CS2: &[u8] = include_bytes!("../../assets/icons/cs2.png");
 const ICON_VALORANT: &[u8] = include_bytes!("../../assets/icons/valorant.png");
+const ICON_FACEIT: &[u8] = include_bytes!("../../assets/icons/faceit.png");
+const ICON_STEAM: &[u8] = include_bytes!("../../assets/icons/steam.png");
+const ICON_DISCORD: &[u8] = include_bytes!("../../assets/icons/discord.png");
 const ICON_CLOUDFLARE: &[u8] = include_bytes!("../../assets/icons/cloudflare.png");
 const ICON_GOOGLE: &[u8] = include_bytes!("../../assets/icons/google.png");
 const ICON_QUAD9: &[u8] = include_bytes!("../../assets/icons/quad9.png");
@@ -92,10 +95,13 @@ struct IconBank {
 impl IconBank {
     fn load(ctx: &egui::Context) -> Self {
         let mut textures = HashMap::new();
-        let entries: [(&'static str, &[u8]); 8] = [
+        let entries: [(&'static str, &[u8]); 11] = [
             ("gamersclub", ICON_GAMERSCLUB),
             ("cs2", ICON_CS2),
             ("valorant", ICON_VALORANT),
+            ("faceit", ICON_FACEIT),
+            ("steam", ICON_STEAM),
+            ("discord", ICON_DISCORD),
             ("cloudflare", ICON_CLOUDFLARE),
             ("google", ICON_GOOGLE),
             ("quad9", ICON_QUAD9),
@@ -124,6 +130,9 @@ impl IconBank {
             "gamersclub" => Some("gamersclub"),
             "cs2_gru_1" | "cs2_gru_2" => Some("cs2"),
             "valorant_sp" | "valorant_riot_api" => Some("valorant"),
+            "faceit" => Some("faceit"),
+            "steam" => Some("steam"),
+            "discord" => Some("discord"),
             "cloudflare" => Some("cloudflare"),
             "google" => Some("google"),
             _ => None,

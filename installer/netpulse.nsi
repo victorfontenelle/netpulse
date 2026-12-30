@@ -9,7 +9,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "NetPulse"
-!define APP_VERSION "0.4.0"
+!define APP_VERSION "0.4.1"
 !define APP_PUBLISHER "NetPulse"
 !define APP_EXE "NetPulse.exe"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NetPulse"
@@ -34,13 +34,13 @@ SetCompressor /SOLID lzma
 ; Language
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 
-VIProductVersion "0.4.0.0"
+VIProductVersion "0.4.1.0"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductName" "NetPulse"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "CompanyName" "NetPulse"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "LegalCopyright" "MIT License - NetPulse"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileDescription" "Instalador do NetPulse - Gaming Telemetry & DNS Monitor"
-VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileVersion" "0.4.0.0"
-VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductVersion" "0.4.0"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileVersion" "0.4.1.0"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductVersion" "0.4.1"
 
 Section "NetPulse (obrigatório)" SecMain
     SectionIn RO
