@@ -1,5 +1,10 @@
+pub mod bandwidth;
+pub mod compare;
 pub mod dns;
+pub mod gamer;
+pub mod history;
 pub mod models;
 pub mod ping;
 pub mod route;
 pub mod servers;
+pub mod speed;

@@ -355,7 +355,7 @@ pub fn matching_ipv6_dns(primary_v4: &str) -> Option<(&'static str, &'static str
 // ============================================================================
 
 #[cfg(target_os = "windows")]
-async fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
+pub(crate) async fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     Command::new(program)
@@ -462,7 +462,7 @@ foreach ($a in $ordered) {
 /// (`Start-Process -Verb RunAs -PassThru -Wait`) using `-EncodedCommand` (UTF-16LE Base64)
 /// so quotes, spaces, and accented interface names (e.g. "Conexão Local") never break.
 #[cfg(target_os = "windows")]
-async fn run_admin_powershell_windows(action_script: &str, action_label: &str) -> Result<(), String> {
+pub(crate) async fn run_admin_powershell_windows(action_script: &str, action_label: &str) -> Result<(), String> {
     let err_path = std::env::temp_dir().join(format!("netpulse_dns_err_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&err_path);
     let q_err = ps_single_quote(&err_path.to_string_lossy());

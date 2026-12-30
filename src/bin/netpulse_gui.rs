@@ -11,7 +11,12 @@ use netpulse::models::{
     PingQuality, ProbeMode, TargetCategory, TargetConfig, TargetStats,
 };
 use netpulse::ping;
+use netpulse::bandwidth;
+use netpulse::compare;
+use netpulse::gamer;
+use netpulse::history;
 use netpulse::route;
+use netpulse::speed;
 use netpulse::servers;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -155,6 +160,10 @@ enum Page {
     Overview,
     Burst,
     Route,
+    Speed,
+    History,
+    Gamer,
+    Compare,
     Dns,
 }
 
@@ -195,6 +204,12 @@ enum GuiEvent {
     RouteHop(route::Hop),
     RouteFinished(Option<String>),
     WarpResult(Result<route::WarpComparison, String>),
+    SpeedPhase(speed::Phase),
+    SpeedFinished(Result<speed::SpeedResult, String>),
+    BandwidthScanned(Result<Vec<bandwidth::ProcNet>, String>),
+    ProcessKilled(Result<String, String>),
+    GamerToggled(Result<(bool, String), String>),
+    IspDetected { isp: String, city: String },
 }
 
 struct NetPulseGui {
@@ -228,6 +243,25 @@ struct NetPulseGui {
     warp_running: bool,
     warp_result: Option<route::WarpComparison>,
     warp_installed: bool,
+    // Speedtest & Bufferbloat state
+    speed_running: bool,
+    speed_phase: Option<speed::Phase>,
+    speed_result: Option<speed::SpeedResult>,
+    // Session history state
+    recorder: history::Recorder,
+    history_target_idx: usize,
+    history_days: u64,
+    history_rows: Vec<history::Row>,
+    // Gamer mode & bandwidth state
+    gamer_active: bool,
+    gamer_busy: bool,
+    bw_scanning: bool,
+    bw_procs: Vec<bandwidth::ProcNet>,
+    // ISP comparator state
+    compare_owner: String,
+    compare_isp: String,
+    compare_city: String,
+    compare_cards: Vec<compare::Card>,
 
     // DNS manager state
     interfaces: Vec<NetworkInterface>,
@@ -282,6 +316,23 @@ impl NetPulseGui {
             warp_running: false,
             warp_result: None,
             warp_installed: route::warp_installed(),
+            speed_running: false,
+            speed_phase: None,
+            speed_result: None,
+            recorder: history::Recorder::default(),
+            history_target_idx: 0,
+            history_days: 7,
+            history_rows: history::load_rows(7),
+            gamer_active: gamer::is_active(),
+            gamer_busy: false,
+            bw_scanning: false,
+            bw_procs: Vec::new(),
+            compare_owner: std::env::var("USERNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "Jogador".to_string()),
+            compare_isp: "Detectando...".to_string(),
+            compare_city: String::new(),
+            compare_cards: compare::load_cards(),
             interfaces: vec![NetworkInterface {
                 name: "Detectando...".to_string(),
                 current_dns: vec![],
@@ -312,6 +363,11 @@ impl NetPulseGui {
     }
 
     fn spawn_startup_tasks(&self) {
+        let tx_isp = self.tx.clone();
+        self.rt.spawn(async move {
+            let (isp, city) = compare::detect_isp().await;
+            let _ = tx_isp.send(GuiEvent::IspDetected { isp, city });
+        });
         let tx_relays = self.tx.clone();
         self.rt.spawn(async move {
             if let Some(ips) = servers::fetch_valve_gru_relays().await {
@@ -353,6 +409,118 @@ impl NetPulseGui {
                     protocol: outcome.protocol,
                 });
             });
+        }
+    }
+
+    fn start_speedtest(&mut self) {
+        if self.speed_running {
+            return;
+        }
+        self.speed_running = true;
+        self.speed_phase = Some(speed::Phase::Idle);
+        self.notify(ToastKind::Info, "Rodando Speedtest & Bufferbloat (~20s)...");
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let txp = tx.clone();
+            let res = speed::run(move |ph| {
+                let _ = txp.send(GuiEvent::SpeedPhase(ph));
+            })
+            .await;
+            let _ = tx.send(GuiEvent::SpeedFinished(res));
+        });
+    }
+
+    fn reload_history(&mut self) {
+        self.recorder.flush();
+        self.history_rows = history::load_rows(self.history_days);
+    }
+
+    fn start_bandwidth_scan(&mut self) {
+        if self.bw_scanning {
+            return;
+        }
+        self.bw_scanning = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = bandwidth::scan().await;
+            let _ = tx.send(GuiEvent::BandwidthScanned(res));
+        });
+    }
+
+    fn kill_process(&mut self, proc_net: bandwidth::ProcNet) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = bandwidth::kill(&proc_net)
+                .await
+                .map(|()| format!("'{}' (PID {}) encerrado.", proc_net.name, proc_net.pid));
+            let _ = tx.send(GuiEvent::ProcessKilled(res));
+        });
+    }
+
+    fn toggle_gamer_mode(&mut self, enable: bool) {
+        if self.gamer_busy {
+            return;
+        }
+        self.gamer_busy = true;
+        self.notify(
+            ToastKind::Info,
+            if enable {
+                "Ativando Modo Gamer (aguarde UAC)..."
+            } else {
+                "Restaurando configurações originais (aguarde UAC)..."
+            },
+        );
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = if enable {
+                gamer::enable().await.map(|m| (true, m))
+            } else {
+                gamer::disable().await.map(|m| (false, m))
+            };
+            let _ = tx.send(GuiEvent::GamerToggled(res));
+        });
+    }
+
+    fn save_compare_card(&mut self) {
+        let owner = self.compare_owner.trim();
+        let owner = if owner.is_empty() { "Jogador" } else { owner }.to_string();
+        let results: Vec<compare::TargetResult> = self
+            .targets
+            .iter()
+            .filter(|t| t.sent > 0)
+            .map(|t| compare::TargetResult {
+                target_id: t.config.id.clone(),
+                name: t.config.name.clone(),
+                avg_ms: t.avg_ms().unwrap_or(0.0),
+                loss_pct: t.loss_pct(),
+                jitter_ms: t.jitter_ms,
+                samples: t.sent,
+            })
+            .collect();
+        if results.is_empty() {
+            self.notify(ToastKind::Error, "Aguarde alguns segundos de medição antes de salvar.");
+            return;
+        }
+        let card = compare::Card {
+            version: 1,
+            owner,
+            isp: self.compare_isp.clone(),
+            city: self.compare_city.clone(),
+            created_unix: history::now_unix(),
+            results,
+            down_mbps: self.speed_result.as_ref().map(|r| r.down_mbps),
+            up_mbps: self.speed_result.as_ref().map(|r| r.up_mbps),
+            bloat_grade: self.speed_result.as_ref().and_then(|r| r.grade().map(str::to_string)),
+        };
+        match compare::save_card(&card) {
+            Ok(path) => {
+                self.compare_cards = compare::load_cards();
+                self.notify(
+                    ToastKind::Success,
+                    format!("Cartão salvo em {}", path.display()),
+                );
+            }
+            Err(e) => self.notify(ToastKind::Error, e),
         }
     }
 
@@ -617,6 +785,7 @@ impl NetPulseGui {
                     rtt_ms,
                     protocol,
                 } => {
+                    self.recorder.record(&target_id, rtt_ms);
                     if let Some(t) = self.targets.iter_mut().find(|t| t.config.id == target_id) {
                         t.record_sample(rtt_ms, &protocol);
                     }
@@ -735,6 +904,50 @@ impl NetPulseGui {
                         }
                         Err(e) => self.notify(ToastKind::Error, e),
                     }
+                }
+                GuiEvent::SpeedPhase(ph) => self.speed_phase = Some(ph),
+                GuiEvent::SpeedFinished(res) => {
+                    self.speed_running = false;
+                    self.speed_phase = None;
+                    match res {
+                        Ok(r) => {
+                            self.speed_result = Some(r);
+                            self.notify(ToastKind::Success, "Speedtest & Bufferbloat concluídos.");
+                        }
+                        Err(e) => self.notify(ToastKind::Error, e),
+                    }
+                }
+                GuiEvent::BandwidthScanned(res) => {
+                    self.bw_scanning = false;
+                    match res {
+                        Ok(list) => {
+                            let n = list.len();
+                            self.bw_procs = list;
+                            self.notify(ToastKind::Info, format!("{n} programa(s) com conexões ativas."));
+                        }
+                        Err(e) => self.notify(ToastKind::Error, e),
+                    }
+                }
+                GuiEvent::ProcessKilled(res) => match res {
+                    Ok(msg) => {
+                        self.notify(ToastKind::Success, msg);
+                        self.start_bandwidth_scan();
+                    }
+                    Err(e) => self.notify(ToastKind::Error, e),
+                },
+                GuiEvent::GamerToggled(res) => {
+                    self.gamer_busy = false;
+                    match res {
+                        Ok((active, msg)) => {
+                            self.gamer_active = active;
+                            self.notify(ToastKind::Success, msg);
+                        }
+                        Err(e) => self.notify(ToastKind::Error, e),
+                    }
+                }
+                GuiEvent::IspDetected { isp, city } => {
+                    self.compare_isp = isp;
+                    self.compare_city = city;
                 }
                 GuiEvent::BurstFinished => {
                     self.burst_running = false;
@@ -888,6 +1101,10 @@ impl eframe::App for NetPulseGui {
                             Page::Overview => self.render_overview(ui, &diag),
                             Page::Burst => self.render_burst_page(ui),
                             Page::Route => self.render_route_page(ui),
+                            Page::Speed => self.render_speed_page(ui),
+                            Page::History => self.render_history_page(ui),
+                            Page::Gamer => self.render_gamer_page(ui),
+                            Page::Compare => self.render_compare_page(ui),
                             Page::Dns => self.render_dns_page(ui),
                         }
                     });
@@ -902,6 +1119,10 @@ impl eframe::App for NetPulseGui {
         }
 
         ctx.request_repaint_after(Duration::from_millis(90));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.recorder.flush();
     }
 }
 
@@ -995,13 +1216,28 @@ impl NetPulseGui {
         );
         ui.add_space(8.0);
 
-        self.nav_button(ui, Page::Overview, "Visão Geral", "Ping ao vivo & jogos");
-        ui.add_space(6.0);
-        self.nav_button(ui, Page::Burst, "Teste de Perda", "Rajada de pacotes");
-        ui.add_space(6.0);
-        self.nav_button(ui, Page::Route, "Diagnóstico de Rota", "Traceroute & WARP");
-        ui.add_space(6.0);
-        self.nav_button(ui, Page::Dns, "DNS & Benchmark", "Trocar & otimizar DNS");
+        let nav_h = (ui.available_height() - 150.0).max(160.0);
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_nav_scroll")
+            .max_height(nav_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.nav_button(ui, Page::Overview, "Visão Geral", "Ping ao vivo & jogos");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Burst, "Teste de Perda", "Rajada de pacotes");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Route, "Diagnóstico de Rota", "Traceroute & WARP");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Speed, "Speedtest & Bloat", "Velocidade & carga");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::History, "Histórico", "Ping por horário");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Gamer, "Modo Gamer & Banda", "Otimizar & fechar apps");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Compare, "Comparar ISPs", "Cartões com amigos");
+                ui.add_space(4.0);
+                self.nav_button(ui, Page::Dns, "DNS & Benchmark", "Trocar & otimizar DNS");
+            });
 
         // Bottom footer pinned cleanly to bottom of sidebar
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -2216,6 +2452,508 @@ impl NetPulseGui {
         });
     }
 
+    fn render_speed_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Speedtest & Bufferbloat")
+                .font(font_semi(23.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Mede download, upload e o quanto seu ping dispara quando a rede está sob carga (bufferbloat) usando a Cloudflare.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let label = match self.speed_phase {
+                    Some(speed::Phase::Idle) => "Medindo ping ocioso...",
+                    Some(speed::Phase::Download) => "Testando Download...",
+                    Some(speed::Phase::Upload) => "Testando Upload...",
+                    None => "Iniciar Speedtest & Bufferbloat",
+                };
+                if primary_button(ui, label).clicked() && !self.speed_running {
+                    self.start_speedtest();
+                }
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("Dura ~20 segundos. Evite rodar durante a partida.")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+        });
+        ui.add_space(14.0);
+
+        if let Some(r) = &self.speed_result {
+            let grade = r.grade().unwrap_or("?");
+            let bloat = r.bloat_ms();
+            let grade_col = match grade {
+                "A+" | "A" => EMERALD,
+                "B" => AMBER,
+                _ => ROSE,
+            };
+            ui.columns(4, |cols| {
+                kpi_box(&mut cols[0], "DOWNLOAD", &format!("{:.1} Mbps", r.down_mbps), "Cloudflare 4 streams", ACCENT_CYAN);
+                kpi_box(&mut cols[1], "UPLOAD", &format!("{:.1} Mbps", r.up_mbps), "Cloudflare 4 streams", ACCENT_CYAN);
+                kpi_box(
+                    &mut cols[2],
+                    "PING OCIOSO",
+                    &r.idle_ms.map(|v| format!("{v:.0} ms")).unwrap_or_else(|| "—".into()),
+                    "1.1.1.1 sem carga",
+                    r.idle_ms.map(ping_color).unwrap_or(TEXT_MUTED),
+                );
+                kpi_box(
+                    &mut cols[3],
+                    "BUFFERBLOAT",
+                    grade,
+                    &bloat.map(|b| format!("+{b:.0} ms sob carga")).unwrap_or_else(|| "—".into()),
+                    grade_col,
+                );
+            });
+            ui.add_space(14.0);
+
+            obsidian_card(ui, 16, false, None, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Ping sob carga")
+                        .font(font_semi(15.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                let idle = r.idle_ms.unwrap_or(0.0);
+                let fmt_loaded = |v: Option<f64>| match v {
+                    Some(ms) => format!("{ms:.0} ms (+{:.0} ms)", (ms - idle).max(0.0)),
+                    None => "sem resposta".to_string(),
+                };
+                ui.label(RichText::new(format!("• Ocioso: {idle:.0} ms")).size(13.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new(format!("• Durante Download: {}", fmt_loaded(r.down_loaded_ms))).size(13.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new(format!("• Durante Upload: {}", fmt_loaded(r.up_loaded_ms))).size(13.0).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
+                ui.label(RichText::new(speed::grade_advice(grade)).size(13.0).color(grade_col));
+            });
+        }
+    }
+
+    fn render_history_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Histórico por Horário")
+                .font(font_semi(23.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Salva automaticamente um resumo por minuto enquanto o NetPulse está aberto, para provar horários de pico da operadora.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Servidor:").size(13.0).color(TEXT_SECONDARY));
+                let cur = self
+                    .targets
+                    .get(self.history_target_idx)
+                    .map(|t| t.config.name.clone())
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt("history_target_combo")
+                    .width(220.0)
+                    .selected_text(cur)
+                    .show_ui(ui, |ui| {
+                        for (i, t) in self.targets.iter().enumerate() {
+                            ui.selectable_value(&mut self.history_target_idx, i, &t.config.name);
+                        }
+                    });
+
+                ui.add_space(8.0);
+                for (days, lbl) in [(1u64, "24h"), (7, "7 dias"), (30, "30 dias")] {
+                    let active = self.history_days == days;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .font(font_semi(12.0))
+                                    .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+                            )
+                            .fill(if active { ACCENT_CYAN } else { BG_CARD_ALT })
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        self.history_days = days;
+                        self.reload_history();
+                    }
+                }
+
+                ui.add_space(8.0);
+                if subtle_button(ui, "Atualizar").clicked() {
+                    self.reload_history();
+                }
+                if subtle_button(ui, "Exportar CSV").clicked() {
+                    self.reload_history();
+                    let dest = history::data_dir()
+                        .join(format!("netpulse_export_{}.csv", history::now_unix()));
+                    match history::export_csv(&self.history_rows, &dest) {
+                        Ok(()) => self.notify(ToastKind::Success, format!("CSV salvo em {}", dest.display())),
+                        Err(e) => self.notify(ToastKind::Error, format!("Falha ao exportar: {e}")),
+                    }
+                }
+                if subtle_button(ui, "Limpar").clicked() {
+                    history::clear_history();
+                    self.history_rows.clear();
+                    self.notify(ToastKind::Info, "Histórico apagado.");
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        let target_id = self
+            .targets
+            .get(self.history_target_idx)
+            .map(|t| t.config.id.as_str())
+            .unwrap_or("");
+        let stats = history::hourly(&self.history_rows, target_id);
+        let max_ms = stats
+            .iter()
+            .map(|s| s.avg_ms)
+            .fold(10.0_f64, f64::max);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Ping médio por hora do dia (00h – 23h)")
+                    .font(font_semi(15.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(10.0);
+
+            let desired = Vec2::new(ui.available_width().max(320.0), 170.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+            let painter = ui.painter();
+            let chart = Rect::from_min_max(
+                Pos2::new(rect.left() + 6.0, rect.top() + 8.0),
+                Pos2::new(rect.right() - 6.0, rect.bottom() - 22.0),
+            );
+            let col_w = chart.width() / 24.0;
+            let mut hovered: Option<(usize, history::HourStat)> = None;
+
+            for (h, st) in stats.iter().enumerate() {
+                let x0 = chart.left() + h as f32 * col_w + 2.0;
+                let x1 = x0 + (col_w - 4.0).max(4.0);
+                let bg_bar = Rect::from_min_max(Pos2::new(x0, chart.top()), Pos2::new(x1, chart.bottom()));
+                painter.rect_filled(bg_bar, CornerRadius::same(3), BG_INPUT);
+
+                if st.samples > 0 && st.avg_ms > 0.0 {
+                    let frac = (st.avg_ms / max_ms).clamp(0.06, 1.0) as f32;
+                    let top = chart.bottom() - chart.height() * frac;
+                    let bar = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1, chart.bottom()));
+                    painter.rect_filled(bar, CornerRadius::same(3), ping_color(st.avg_ms));
+                }
+
+                if h % 3 == 0 {
+                    painter.text(
+                        Pos2::new((x0 + x1) * 0.5, chart.bottom() + 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{h:02}h"),
+                        FontId::proportional(10.0),
+                        TEXT_MUTED,
+                    );
+                }
+
+                if let Some(pos) = resp.hover_pos() {
+                    if bg_bar.contains(pos) {
+                        hovered = Some((h, *st));
+                    }
+                }
+            }
+
+            if let Some((h, st)) = hovered {
+                egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("hist_tip"), |ui| {
+                    if st.samples == 0 {
+                        ui.label(format!("{h:02}h: sem dados"));
+                    } else {
+                        ui.label(format!(
+                            "{h:02}h — média {:.0} ms | perda {:.1}% | {} amostras",
+                            st.avg_ms, st.loss_pct, st.samples
+                        ));
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            if let Some(msg) = history::insight(&stats) {
+                ui.label(RichText::new(msg).size(13.0).color(ACCENT_CYAN));
+            } else {
+                ui.label(
+                    RichText::new("Deixe o NetPulse aberto em horários diferentes para comparar picos de ping.")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Registros carregados: {} minuto(s) | Arquivo: {}",
+                    self.history_rows.len(),
+                    history::history_path().display()
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
+        });
+    }
+
+    fn render_gamer_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Modo Gamer & Uso de Banda")
+                .font(font_semi(23.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Ajustes locais para reduzir engasgos e fechar programas que roubam banda. Melhora estabilidade e jitter — não reduz o ping físico em ms.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Modo Gamer (Windows)")
+                        .font(font_semi(16.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                if self.gamer_active {
+                    badge(ui, "ATIVO", EMERALD, EMERALD_BG);
+                } else {
+                    badge(ui, "INATIVO", TEXT_MUTED, BG_CARD_ALT);
+                }
+            });
+            ui.add_space(8.0);
+            for (title, desc) in gamer::describe() {
+                ui.label(
+                    RichText::new(format!("• {title} — {desc}"))
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if !self.gamer_active {
+                    let lbl = if self.gamer_busy { "Aplicando..." } else { "Ativar Modo Gamer (Admin)" };
+                    if primary_button(ui, lbl).clicked() && !self.gamer_busy {
+                        self.toggle_gamer_mode(true);
+                    }
+                } else {
+                    let lbl = if self.gamer_busy { "Restaurando..." } else { "Restaurar Padrão (Admin)" };
+                    if primary_button(ui, lbl).clicked() && !self.gamer_busy {
+                        self.toggle_gamer_mode(false);
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Salva backup automático antes de alterar o registro.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+        });
+        ui.add_space(14.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Quem está usando a rede")
+                        .font(font_semi(16.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if self.bw_scanning { "Escaneando..." } else { "Escanear agora" };
+                    if primary_button(ui, lbl).clicked() && !self.bw_scanning {
+                        self.start_bandwidth_scan();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                fixed_mono_cell(ui, 65.0, "PID", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 210.0, "Programa", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 55.0, "TCP", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 55.0, "UDP", TEXT_MUTED, true);
+                fixed_mono_cell(ui, 90.0, "Status", TEXT_MUTED, true);
+            });
+            ui.add_space(4.0);
+
+            if self.bw_procs.is_empty() {
+                ui.label(
+                    RichText::new("Clique em \"Escanear agora\" para listar os programas com conexões ativas.")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                let mut to_kill: Option<bandwidth::ProcNet> = None;
+                for p in self.bw_procs.iter().take(25) {
+                    ui.horizontal(|ui| {
+                        fixed_mono_cell(ui, 65.0, &p.pid.to_string(), TEXT_MUTED, false);
+                        fixed_mono_cell(ui, 210.0, &p.name, TEXT_PRIMARY, bandwidth::is_heavy_hint(&p.name));
+                        fixed_mono_cell(ui, 55.0, &p.tcp.to_string(), TEXT_SECONDARY, false);
+                        fixed_mono_cell(ui, 55.0, &p.udp.to_string(), TEXT_SECONDARY, false);
+                        if bandwidth::is_protected(&p.name) {
+                            fixed_mono_cell(ui, 90.0, "Protegido", TEXT_MUTED, false);
+                        } else {
+                            if bandwidth::is_heavy_hint(&p.name) {
+                                badge(ui, "BANDA", AMBER, AMBER_BG);
+                            }
+                            if subtle_button(ui, "Encerrar").clicked() {
+                                to_kill = Some(p.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(p) = to_kill {
+                    self.kill_process(p);
+                }
+            }
+        });
+    }
+
+    fn render_compare_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Comparador de Operadoras")
+                .font(font_semi(23.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Exporte um cartão com seus resultados (sem incluir seu IP) e coloque os cartões JSON dos seus amigos na mesma pasta para comparar rotas.",
+            )
+            .size(13.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Seu apelido:").size(13.0).color(TEXT_SECONDARY));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.compare_owner)
+                        .desired_width(140.0)
+                        .hint_text("Ex.: Victor"),
+                );
+                ui.add_space(10.0);
+                let isp_txt = if self.compare_city.is_empty() {
+                    format!("Operadora: {}", self.compare_isp)
+                } else {
+                    format!("Operadora: {} ({})", self.compare_isp, self.compare_city)
+                };
+                ui.label(RichText::new(isp_txt).size(12.5).color(ACCENT_CYAN));
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Salvar meu cartão").clicked() {
+                    self.save_compare_card();
+                }
+                if subtle_button(ui, "Recarregar pasta").clicked() {
+                    self.compare_cards = compare::load_cards();
+                    self.notify(
+                        ToastKind::Info,
+                        format!("{} cartão(ões) carregado(s).", self.compare_cards.len()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Pasta de cartões: {}", compare::cards_dir().display()))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(14.0);
+
+        obsidian_card(ui, 16, false, None, |ui| {
+            ui.set_width(ui.available_width());
+            if self.compare_cards.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Nenhum cartão na pasta ainda. Salve o seu cartão acima e peça para seus amigos mandarem o arquivo .json deles.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                let targets = compare::all_targets(&self.compare_cards);
+                egui::ScrollArea::horizontal()
+                    .id_salt("compare_table_hscroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            fixed_mono_cell(ui, 170.0, "Servidor", TEXT_MUTED, true);
+                            for c in &self.compare_cards {
+                                let hdr = format!("{} ({})", c.owner, c.isp);
+                                fixed_mono_cell(ui, 155.0, &hdr, TEXT_PRIMARY, true);
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        for (tid, tname) in &targets {
+                            let best_idx = compare::best_for(&self.compare_cards, tid);
+                            ui.horizontal(|ui| {
+                                fixed_mono_cell(ui, 170.0, tname, TEXT_SECONDARY, false);
+                                for (idx, c) in self.compare_cards.iter().enumerate() {
+                                    let is_best = best_idx == Some(idx);
+                                    let cell = c
+                                        .results
+                                        .iter()
+                                        .find(|r| r.target_id == *tid)
+                                        .map(|r| {
+                                            if r.loss_pct > 0.0 {
+                                                format!("{:.0} ms ({:.0}% loss)", r.avg_ms, r.loss_pct)
+                                            } else {
+                                                format!("{:.0} ms", r.avg_ms)
+                                            }
+                                        })
+                                        .unwrap_or_else(|| "—".to_string());
+                                    let col = if is_best { EMERALD } else { TEXT_PRIMARY };
+                                    fixed_mono_cell(ui, 155.0, &cell, col, is_best);
+                                }
+                            });
+                        }
+
+                        if self.compare_cards.iter().any(|c| c.down_mbps.is_some()) {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                fixed_mono_cell(ui, 170.0, "Speed / Bloat", TEXT_MUTED, true);
+                                for c in &self.compare_cards {
+                                    let txt = match (c.down_mbps, c.up_mbps, c.bloat_grade.as_deref()) {
+                                        (Some(d), Some(u), Some(g)) => format!("{d:.0}/{u:.0}M ({g})"),
+                                        _ => "—".to_string(),
+                                    };
+                                    fixed_mono_cell(ui, 155.0, &txt, ACCENT_CYAN, false);
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+    }
+
     fn render_dns_page(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2975,6 +3713,43 @@ fn paint_nav_icon(painter: &egui::Painter, rect: Rect, page: Page, color: Color3
             for q in pts {
                 painter.circle_filled(q, 2.2, color);
             }
+        }
+        Page::Speed => {
+            painter.circle_stroke(c, r, Stroke::new(1.5_f32, color));
+            painter.line_segment(
+                [c, Pos2::new(c.x + r * 0.65, c.y - r * 0.55)],
+                Stroke::new(1.8_f32, color),
+            );
+            painter.circle_filled(c, 2.0, color);
+        }
+        Page::History => {
+            painter.circle_stroke(c, r, Stroke::new(1.5_f32, color));
+            painter.line_segment(
+                [c, Pos2::new(c.x, c.y - r * 0.6)],
+                Stroke::new(1.6_f32, color),
+            );
+            painter.line_segment(
+                [c, Pos2::new(c.x + r * 0.5, c.y + r * 0.25)],
+                Stroke::new(1.6_f32, color),
+            );
+        }
+        Page::Gamer => {
+            let pts = vec![
+                Pos2::new(c.x + r * 0.15, c.y - r * 0.9),
+                Pos2::new(c.x - r * 0.55, c.y + r * 0.05),
+                Pos2::new(c.x + r * 0.05, c.y + r * 0.05),
+                Pos2::new(c.x - r * 0.15, c.y + r * 0.9),
+                Pos2::new(c.x + r * 0.55, c.y - r * 0.05),
+                Pos2::new(c.x - r * 0.05, c.y - r * 0.05),
+            ];
+            painter.add(Shape::line(pts, Stroke::new(1.6_f32, color)));
+        }
+        Page::Compare => {
+            let w = r * 0.72;
+            let left = Rect::from_min_max(Pos2::new(c.x - r, c.y - r * 0.7), Pos2::new(c.x - r + w, c.y + r * 0.7));
+            let right = Rect::from_min_max(Pos2::new(c.x + r - w, c.y - r * 0.7), Pos2::new(c.x + r, c.y + r * 0.7));
+            painter.rect_stroke(left, CornerRadius::same(2), Stroke::new(1.4_f32, color), StrokeKind::Inside);
+            painter.rect_stroke(right, CornerRadius::same(2), Stroke::new(1.4_f32, color), StrokeKind::Inside);
         }
         Page::Dns => {
             painter.circle_stroke(c, r, Stroke::new(1.6_f32, color));

@@ -36,6 +36,11 @@ Acesse a aba **[Releases](https://github.com/victorfontenelle/netpulse/releases/
 - **Google DNS (`8.8.8.8`), Cloudflare (`1.1.1.1`) e Roteador Local:** detecta automaticamente o gateway local para mostrar se o lag/loss está no Wi-Fi/roteador ou no provedor.
 - **Score da Rede (0–100) + Gráfico Spline:** curva suavizada com linha tracejada da média, marcadores vermelhos de perda de pacote, tooltip interativo e pílulas de troca rápida (`GC`, `CS2`, `Valorant`, `1.1.1.1`, `Google DNS`, `Roteador`).
 - **Servidores personalizados:** adicione qualquer IP de partida ou domínio (`host:porta` para teste TCP).
+- **Mais servidores:** agora inclui **Faceit** (`api.faceit.com`), **Steam** (`steamcommunity.com`) e **Discord** (`gateway.discord.gg`).
+- **Speedtest & Bufferbloat:** mede download, upload e o aumento de ping sob carga pela Cloudflare, com nota de `A+` a `F`.
+- **Histórico por Horário + CSV:** grava automaticamente resumos por minuto, exibe gráfico 00h–23h e exporta CSV.
+- **Modo Gamer & Uso de Banda:** otimizações de estabilidade no Windows com backup/restauração (UAC) + lista de processos usando a rede com botão para encerrar.
+- **Comparador de Operadoras:** gera um cartão JSON (sem seu IP) para comparar pings e rotas lado a lado com amigos.
 - **Diagnóstico de Rota (novo):** traceroute com análise em português (Wi-Fi/roteador, maior salto da operadora, distância física) e **comparador de ping com/sem Cloudflare WARP** (requer o WARP instalado).
 
 ### Teste Intensivo de Perda de Pacotes (Burst)
